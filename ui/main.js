@@ -2,16 +2,19 @@
 //
 // Settings  loadSettings(), save(patch) -> commands get_settings / save_settings;
 //           every input saves on change
-// Scan      scan button -> command scan; renderDevices(list) (textContent only)
+// Scan      scan button -> command scan; renderDevices(list) (textContent only),
+//           signalBars(rssi) = 0-4 bars
 // Session   connect(id) -> command connect; disconnect button -> command disconnect
 //           showConnected(on) switches between the setup and the big bpm view;
 //           ACTIVE phases (incl. reconnecting) keep the bpm view
-// Events    devices, status {phase, message} -> applyStatus, heartrate (bpm, 0 = no reading)
+// Events    devices, status {phase, message, detail} -> applyStatus,
+//           heartrate (bpm, 0 = no reading)
 //           sessionPhase = last phase; a scan that ends during a session
 //           leaves the status alone
 // Startup   loadSettings, then get_status (an auto-connect may already be running)
 // chart     canvas line of the last 30 bpm values, push(v)
-// Helpers   $ (querySelector), el (elements), setStatus(phase, message)
+// Helpers   $ (querySelector), el (elements),
+//           setStatus(phase, message, detail) = colored dot + short text, detail as tooltip
 
 "use strict";
 
@@ -31,6 +34,7 @@ const el = {
   chatboxTemplate: $("#chatbox-template"),
   oscPort: $("#osc-port"),
   status: $("#status"),
+  statusText: $("#status-text"),
   setup: $("#setup"),
   hrView: $("#hr-view"),
   hr: $("#hr"),
@@ -40,9 +44,10 @@ const el = {
 let settings = null;
 let sessionPhase = "idle";
 
-function setStatus(phase, message) {
+function setStatus(phase, message, detail = "") {
   el.status.className = "status " + phase;
-  el.status.textContent = message;
+  el.statusText.textContent = message;
+  el.status.title = detail || message;
 }
 
 async function save(patch) {
@@ -69,12 +74,11 @@ async function loadSettings() {
 }
 
 el.authKey.addEventListener("change", async () => {
-  if (await save({ authKey: el.authKey.value.trim() })) setStatus("", "Auth key saved.");
+  if (await save({ authKey: el.authKey.value.trim() })) setStatus("saved", "Saved");
 });
 el.toggleKey.addEventListener("click", () => {
   const show = el.authKey.type === "password";
   el.authKey.type = show ? "text" : "password";
-  el.toggleKey.textContent = show ? "Hide" : "Show";
 });
 el.legacy.addEventListener("change", () => save({ legacyAuth: el.legacy.checked }));
 el.autoConnect.addEventListener("change", () => save({ autoConnect: el.autoConnect.checked }));
@@ -83,12 +87,25 @@ el.chatbox.addEventListener("change", () => {
   save({ chatboxEnabled: el.chatbox.checked });
 });
 el.chatboxTemplate.addEventListener("change", async () => {
-  if (await save({ chatboxTemplate: el.chatboxTemplate.value })) setStatus("", "Chatbox text saved. {HR} is replaced by your heart rate.");
+  if (await save({ chatboxTemplate: el.chatboxTemplate.value })) setStatus("saved", "Saved");
 });
 el.oscPort.addEventListener("change", async () => {
   const port = Number(el.oscPort.value);
   if (!(await save({ oscPort: port }))) el.oscPort.value = settings.oscPort;
 });
+
+function signalBars(rssi) {
+  const level = rssi == null ? 0 : rssi > -60 ? 4 : rssi > -70 ? 3 : rssi > -80 ? 2 : 1;
+  const bars = document.createElement("span");
+  bars.className = "signal";
+  bars.title = rssi == null ? "" : `${rssi} dBm`;
+  for (let i = 1; i <= 4; i++) {
+    const bar = document.createElement("i");
+    if (i <= level) bar.className = "on";
+    bars.append(bar);
+  }
+  return bars;
+}
 
 function renderDevices(devices) {
   el.devices.replaceChildren();
@@ -98,14 +115,11 @@ function renderDevices(devices) {
     const name = document.createElement("span");
     name.className = "name";
     name.textContent = d.name;
-    const meta = document.createElement("span");
-    meta.className = "meta";
-    meta.textContent = d.rssi != null ? `${d.rssi} dBm` : "";
     const btn = document.createElement("button");
     btn.className = "small";
     btn.textContent = "Connect";
     btn.addEventListener("click", () => connect(d.id));
-    li.append(name, meta, btn);
+    li.append(name, signalBars(d.rssi), btn);
     el.devices.append(li);
   }
 }
@@ -114,12 +128,12 @@ el.scan.addEventListener("click", async () => {
   if (el.authKey.value.trim() !== settings.authKey && !(await save({ authKey: el.authKey.value.trim() }))) return;
   el.scan.disabled = true;
   el.devices.replaceChildren();
-  setStatus("connecting", "Scanning… (8 s)");
+  setStatus("connecting", "Scanning…");
   try {
     const devices = await invoke("scan");
     if (ACTIVE.includes(sessionPhase)) return;
     renderDevices(devices);
-    setStatus("", devices.length ? "Pick your band. Bands are outlined in red." : "No devices found. Is the band awake and nearby?");
+    setStatus("idle", devices.length ? `Found ${devices.length}` : "No devices found");
   } catch (e) {
     if (!ACTIVE.includes(sessionPhase)) setStatus("error", String(e));
   } finally {
@@ -129,7 +143,7 @@ el.scan.addEventListener("click", async () => {
 
 async function connect(deviceId) {
   if (!settings.authKey) {
-    setStatus("error", "Enter your auth key first.");
+    setStatus("error", "Enter auth key");
     el.authKey.focus();
     return;
   }
@@ -147,13 +161,14 @@ const ACTIVE = ["connecting", "authenticating", "measuring", "reconnecting"];
 function showConnected(on) {
   el.setup.classList.toggle("hidden", on);
   el.hrView.classList.toggle("hidden", !on);
+  el.disconnect.classList.toggle("hidden", !on);
 }
 
 listen("devices", (e) => renderDevices(e.payload));
 
-function applyStatus({ phase, message }) {
+function applyStatus({ phase, message, detail }) {
   sessionPhase = phase;
-  setStatus(phase, message);
+  setStatus(phase, message, detail);
   showConnected(ACTIVE.includes(phase));
   if (phase !== "measuring") el.hr.textContent = "-";
 }
@@ -164,7 +179,7 @@ listen("heartrate", (e) => {
   const bpm = e.payload;
   el.hr.textContent = bpm > 0 ? bpm : "-";
   if (bpm > 0) {
-    setStatus("measuring", "Sending heart rate to VRChat.");
+    setStatus("measuring", "Live");
     chart.push(bpm);
   }
 });

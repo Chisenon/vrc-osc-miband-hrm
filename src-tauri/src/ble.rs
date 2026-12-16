@@ -70,7 +70,7 @@ pub async fn first_adapter() -> Result<Adapter> {
         .await?
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow!("No Bluetooth adapter found. Is Bluetooth turned on?"))
+        .ok_or_else(|| anyhow!("No Bluetooth adapter"))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -84,7 +84,7 @@ pub struct DeviceInfo {
 
 async fn ensure_powered_on(adapter: &Adapter) -> Result<()> {
     if let Ok(CentralState::PoweredOff) = adapter.adapter_state().await {
-        bail!("Bluetooth is turned off. Turn it on in Windows settings and try again.");
+        bail!("Bluetooth is off");
     }
     Ok(())
 }
@@ -118,7 +118,7 @@ pub async fn scan(
     on_update: impl Fn(&[DeviceInfo]),
 ) -> Result<Vec<DeviceInfo>> {
     ensure_powered_on(adapter).await?;
-    adapter.start_scan(ScanFilter::default()).await.context("Could not start scanning")?;
+    adapter.start_scan(ScanFilter::default()).await.context("Scan failed")?;
     let start = tokio::time::Instant::now();
     let mut last_ids = BTreeSet::new();
     while start.elapsed() < duration {
@@ -143,7 +143,7 @@ pub async fn find_device(adapter: &Adapter, id: &str, timeout: Duration) -> Resu
     if let Some(p) = known_device(adapter, id).await? {
         return Ok(Some(p));
     }
-    adapter.start_scan(ScanFilter::default()).await.context("Could not start scanning")?;
+    adapter.start_scan(ScanFilter::default()).await.context("Scan failed")?;
     let start = tokio::time::Instant::now();
     let mut found = None;
     while found.is_none() && start.elapsed() < timeout {
@@ -180,7 +180,7 @@ impl Chars {
         self.0
             .iter()
             .find(|c| c.uuid == uuid)
-            .ok_or_else(|| anyhow!(Fatal(format!("This device has no characteristic {uuid}. Is it a supported band?"))))
+            .ok_or_else(|| anyhow!(Fatal(format!("Unsupported device (no {uuid})"))))
     }
 }
 
@@ -190,7 +190,7 @@ async fn write(p: &Peripheral, c: &Characteristic, data: &[u8]) -> Result<()> {
     } else {
         WriteType::WithoutResponse
     };
-    p.write(c, data, kind).await.with_context(|| format!("Write to {} failed", c.uuid))
+    p.write(c, data, kind).await.with_context(|| format!("Write failed ({})", c.uuid))
 }
 
 fn is_disconnect(event: Option<CentralEvent>, p: &Peripheral) -> bool {
@@ -220,17 +220,17 @@ async fn session(
     legacy: bool,
     emit: &impl Fn(SessionEvent),
 ) -> Result<()> {
-    emit(SessionEvent::Status("connecting", "Connecting to the band…".into()));
+    emit(SessionEvent::Status("connecting", "Connecting…".into()));
     adapter.stop_scan().await.ok();
     ensure_powered_on(adapter).await?;
     let mut central_events = adapter.events().await?;
     if !p.is_connected().await.unwrap_or(false) {
         tokio::time::timeout(CONNECT_TIMEOUT, p.connect())
             .await
-            .map_err(|_| anyhow!("Connecting timed out. Is the band nearby and not connected to your phone?"))?
-            .context("Could not connect")?;
+            .map_err(|_| anyhow!("Connection timed out"))?
+            .context("Connection failed")?;
     }
-    p.discover_services().await.context("Could not read the band's services")?;
+    p.discover_services().await.context("Connection failed")?;
     let chars = Chars(p.characteristics());
     let mut notes = p.notifications().await?;
 
@@ -247,7 +247,7 @@ async fn session(
         auth = Auth::Chunked(a);
         (sub, miband::CHAR_CHUNKED_WRITE, w)
     };
-    p.subscribe(chars.get(subscribe_to)?).await.context("Could not subscribe for authentication")?;
+    p.subscribe(chars.get(subscribe_to)?).await.context("Auth failed")?;
     for w in &first_writes {
         write(p, chars.get(first_target)?, w).await?;
     }
@@ -257,7 +257,7 @@ async fn session(
     loop {
         tokio::select! {
             n = notes.next() => {
-                let n = n.ok_or_else(|| anyhow!("The connection was lost during authentication."))?;
+                let n = n.ok_or_else(|| anyhow!("Connection lost"))?;
                 match auth.on_notify(n.uuid, &n.value) {
                     AuthStep::Wait => {}
                     AuthStep::Write(target, values) => {
@@ -271,25 +271,21 @@ async fn session(
             }
             e = central_events.next() => {
                 if is_disconnect(e, p) {
-                    bail!("The band disconnected during authentication.");
+                    bail!("Band disconnected");
                 }
             }
             _ = &mut deadline => {
-                bail!(if legacy {
-                    "Authentication timed out. Check the auth key, or try without \"Older device\"."
-                } else {
-                    "Authentication timed out. Check the auth key, or try \"Older device\" for Mi Band 4/5."
-                });
+                bail!("Auth timed out: check the key and the Mi Band 4/5 box");
             }
         }
     }
 
-    emit(SessionEvent::Status("measuring", "Connected. Waiting for heart rate (about 15 s)…".into()));
+    emit(SessionEvent::Status("measuring", "Waiting for heart rate…".into()));
     let control = chars.get(miband::CHAR_HR_CONTROL)?;
     let measure = chars.get(miband::CHAR_HR_MEASURE)?;
     write(p, control, &miband::HR_STOP_MANUAL).await?;
     write(p, control, &miband::HR_STOP_CONTINUOUS).await?;
-    p.subscribe(measure).await.context("Could not subscribe to heart rate")?;
+    p.subscribe(measure).await.context("Heart rate start failed")?;
     write(p, control, &miband::HR_START_CONTINUOUS).await?;
 
     let mut ping = tokio::time::interval(PING_INTERVAL);
@@ -299,7 +295,7 @@ async fn session(
     loop {
         tokio::select! {
             n = notes.next() => {
-                let n = n.ok_or_else(|| anyhow!("The connection to the band was lost."))?;
+                let n = n.ok_or_else(|| anyhow!("Connection lost"))?;
                 if n.uuid == miband::CHAR_HR_MEASURE {
                     watchdog.as_mut().reset(tokio::time::Instant::now() + HR_TIMEOUT);
                     if let Some(bpm) = miband::parse_heart_rate(&n.value) {
@@ -308,14 +304,14 @@ async fn session(
                 }
             }
             _ = &mut watchdog => {
-                bail!("No heart rate from the band for {} s.", HR_TIMEOUT.as_secs());
+                bail!("No heart rate for {} s", HR_TIMEOUT.as_secs());
             }
             _ = ping.tick() => {
-                write(p, control, &miband::HR_PING).await.context("The connection to the band was lost")?;
+                write(p, control, &miband::HR_PING).await.context("Connection lost")?;
             }
             e = central_events.next() => {
                 if is_disconnect(e, p) {
-                    bail!("The band disconnected.");
+                    bail!("Band disconnected");
                 }
             }
         }

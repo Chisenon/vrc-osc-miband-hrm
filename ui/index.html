@@ -12,41 +12,42 @@
   <main>
     <section id="hr-view" class="hidden">
       <h1 id="heartrate"><span id="hr">-</span><span class="unit">BPM</span></h1>
-      <button id="disconnect" class="secondary">Disconnect</button>
     </section>
 
     <section id="setup">
-      <label for="auth-key">Auth key</label>
+      <label for="auth-key">Auth key
+        <span class="help" title="32 hex characters. How to get it: see the README (Gadgetbridge / huami-token).">?</span>
+      </label>
       <div class="row">
-        <input type="password" id="auth-key" placeholder="94359d5b8b092e1286a43cfb62ee7923"
+        <input type="password" id="auth-key" placeholder="32 hex characters"
                autocomplete="off" spellcheck="false" />
-        <button id="toggle-key" class="secondary small" type="button">Show</button>
+        <button id="toggle-key" class="secondary icon" type="button" title="Show / hide">👁</button>
       </div>
-      <p class="hint">32 hex characters. See the README for how to get it (Gadgetbridge / huami-token).</p>
 
-      <label class="check"><input type="checkbox" id="legacy" /> Older device (Mi Band 4/5)</label>
+      <label class="check"><input type="checkbox" id="legacy" /> Mi Band 4/5</label>
 
-      <div class="row">
-        <button id="scan">Scan for bands</button>
-      </div>
+      <button id="scan" class="wide" title="Turn off Bluetooth on your phone first">Scan</button>
       <ul id="devices"></ul>
-      <p class="hint">Turn Bluetooth off on your phone first, or the band will not answer.</p>
     </section>
 
     <section id="options">
-      <label class="check"><input type="checkbox" id="auto-connect" /> Connect to the last band on startup</label>
-      <label class="check"><input type="checkbox" id="chatbox" /> Send to Chatbox</label>
+      <div class="checks">
+        <label class="check"><input type="checkbox" id="auto-connect" /> Auto-connect</label>
+        <label class="check"><input type="checkbox" id="chatbox" /> Chatbox</label>
+      </div>
       <div class="row" id="chatbox-row">
-        <input type="text" id="chatbox-template" maxlength="144" />
+        <input type="text" id="chatbox-template" maxlength="144" title="{HR} = heart rate" />
       </div>
       <details>
-        <summary>Advanced</summary>
-        <label for="osc-port">VRChat OSC port</label>
+        <summary>OSC port</summary>
         <input type="number" id="osc-port" min="1" max="65535" />
       </details>
     </section>
 
-    <p id="status" class="status">Ready.</p>
+    <div class="bar">
+      <p id="status" class="status"><span class="dot"></span><span id="status-text">Ready</span></p>
+      <button id="disconnect" class="secondary small hidden">Disconnect</button>
+    </div>
   </main>
 
   <script src="main.js"></script>

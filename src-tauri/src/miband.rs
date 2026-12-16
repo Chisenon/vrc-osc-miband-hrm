@@ -64,8 +64,8 @@ pub const HR_PING: [u8; 1] = [0x16];
 pub fn parse_auth_key(text: &str) -> Result<[u8; 16], String> {
     let t = text.trim();
     let t = t.strip_prefix("0x").unwrap_or(t);
-    let bytes = hex::decode(t).map_err(|_| "Auth key must be 32 hex characters (0-9, a-f).".to_string())?;
-    bytes.try_into().map_err(|_| "Auth key must be exactly 32 hex characters.".to_string())
+    let bytes = hex::decode(t).map_err(|_| "Key must be 32 hex characters".to_string())?;
+    bytes.try_into().map_err(|_| "Key must be 32 hex characters".to_string())
 }
 
 pub fn parse_heart_rate(value: &[u8]) -> Option<u16> {
@@ -105,15 +105,15 @@ impl LegacyAuth {
         match (value[1], value[2]) {
             (0x02, 0x01) => {
                 let Ok(challenge) = <[u8; 16]>::try_from(&value[3..]) else {
-                    return AuthStep::Failed("Unexpected challenge length from the band.".into());
+                    return AuthStep::Failed("Auth failed (bad reply)".into());
                 };
                 let mut reply = vec![0x03, 0x00];
                 reply.extend_from_slice(&aes128_encrypt_block(&self.key, &challenge));
                 AuthStep::Write(CHAR_AUTH, vec![reply])
             }
             (0x03, 0x01) => AuthStep::Authenticated,
-            (0x03, _) => AuthStep::Failed("The band rejected the auth key.".into()),
-            (0x02, code) => AuthStep::Failed(format!("The band refused authentication (code {code}).")),
+            (0x03, _) => AuthStep::Failed("Wrong auth key".into()),
+            (0x02, code) => AuthStep::Failed(format!("Auth refused (code {code})")),
             _ => AuthStep::Wait,
         }
     }
@@ -196,7 +196,7 @@ impl ChunkedAuth {
         let header;
         if seq == 0 && is_auth && v[12] == 0x04 {
             if v[13] != 0x01 {
-                return AuthStep::Failed(format!("The band refused authentication (code {}).", v[13]));
+                return AuthStep::Failed(format!("Auth refused (code {})", v[13]));
             }
             header = 14;
             self.buffer.clear();
@@ -205,11 +205,11 @@ impl ChunkedAuth {
             return if v[13] == 0x01 {
                 AuthStep::Authenticated
             } else {
-                AuthStep::Failed("The band rejected the auth key.".into())
+                AuthStep::Failed("Wrong auth key".into())
             };
         } else if seq > 0 && self.expected > 0 {
             if seq != self.last_seq.wrapping_add(1) {
-                return AuthStep::Failed("Lost part of the band's reply; try again.".into());
+                return AuthStep::Failed("Auth failed (lost reply)".into());
             }
             header = 5;
         } else {
@@ -222,14 +222,14 @@ impl ChunkedAuth {
             return AuthStep::Wait;
         }
         if self.buffer.len() < 16 + ECC_PUB_KEY_SIZE {
-            return AuthStep::Failed("The band's reply was too short.".into());
+            return AuthStep::Failed("Auth failed (bad reply)".into());
         }
 
         let random: [u8; 16] = self.buffer[..16].try_into().unwrap();
         let band_public: [u8; ECC_PUB_KEY_SIZE] = self.buffer[16..16 + ECC_PUB_KEY_SIZE].try_into().unwrap();
         self.expected = 0;
         let Some(shared) = self.keys.shared_secret(&band_public) else {
-            return AuthStep::Failed("The band sent an invalid public key.".into());
+            return AuthStep::Failed("Auth failed (bad band key)".into());
         };
         let mut session = [0u8; 16];
         for i in 0..16 {

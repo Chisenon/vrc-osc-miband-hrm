@@ -28,8 +28,11 @@
 //!                returns whether it got as far as measuring
 //!
 //! Events to the UI
-//!   status {phase, message}  connecting | authenticating | measuring | reconnecting
-//!                            | disconnected | error
+//!   status {phase, message, detail}
+//!                            phase: idle | connecting | authenticating | measuring
+//!                                   | reconnecting | disconnected | error
+//!                            message is short; detail (full error chain) is
+//!                            shown as a tooltip
 //!   heartrate                bpm
 //!   devices                  [DeviceInfo]
 //!
@@ -97,10 +100,19 @@ impl AppState {
 struct Status {
     phase: &'static str,
     message: String,
+    detail: String,
 }
 
 fn emit_status(app: &AppHandle, phase: &'static str, message: impl Into<String>) {
-    let status = Status { phase, message: message.into() };
+    emit_status_detail(app, phase, message.into(), String::new());
+}
+
+fn emit_error(app: &AppHandle, phase: &'static str, message: String, err: &anyhow::Error) {
+    emit_status_detail(app, phase, message, format!("{err:#}"));
+}
+
+fn emit_status_detail(app: &AppHandle, phase: &'static str, message: String, detail: String) {
+    let status = Status { phase, message, detail };
     *app.state::<AppState>().status.lock().unwrap() = status.clone();
     app.emit("status", status).ok();
 }
@@ -121,15 +133,15 @@ fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> Result<(
         miband::parse_auth_key(&settings.auth_key)?;
     }
     if settings.osc_port == 0 {
-        return Err("OSC port must be between 1 and 65535.".into());
+        return Err("Port must be 1-65535".into());
     }
     if settings.chatbox_template.chars().count() > 144 {
-        return Err("Chatbox text can be at most 144 characters.".into());
+        return Err("Max 144 characters".into());
     }
     state.osc.set_port(settings.osc_port);
     let mut current = state.settings.lock().unwrap();
     settings.last_device = current.last_device.clone();
-    settings::save(&state.config_dir, &settings).map_err(|e| format!("Could not save settings: {e}"))?;
+    settings::save(&state.config_dir, &settings).map_err(|e| format!("Save failed: {e}"))?;
     *current = settings;
     Ok(())
 }
@@ -174,12 +186,12 @@ async fn supervise(app: AppHandle, device_id: String) {
     loop {
         let (reached_measuring, err) = run_attempt(&app, &device_id).await;
         if ble::is_fatal(&err) {
-            emit_status(&app, "error", format!("{err:#}"));
+            emit_error(&app, "error", err.to_string(), &err);
             return;
         }
         failures = if reached_measuring { 0 } else { failures + 1 };
         let wait = RETRY_DELAYS[failures.min(RETRY_DELAYS.len() - 1)];
-        emit_status(&app, "reconnecting", format!("{err:#} Reconnecting in {wait} s…"));
+        emit_error(&app, "reconnecting", format!("{err} · retry in {wait} s"), &err);
         tokio::time::sleep(Duration::from_secs(wait)).await;
     }
 }
@@ -194,10 +206,10 @@ async fn run_attempt(app: &AppHandle, device_id: &str) -> (bool, anyhow::Error) 
             (key, s.legacy_auth)
         };
         let adapter = state.adapter().await.map_err(|e| anyhow::anyhow!(e))?;
-        emit_status(app, "connecting", "Looking for the band…");
+        emit_status(app, "connecting", "Searching…");
         let p = ble::find_device(&adapter, device_id, FIND_TIMEOUT)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("The band was not found. Is it nearby?"))?;
+            .ok_or_else(|| anyhow::anyhow!("Band not found"))?;
         let on_event = |event: SessionEvent| match event {
             SessionEvent::Status(phase, msg) => {
                 if phase == "measuring" && !reached.swap(true, Ordering::Relaxed) {
@@ -211,7 +223,7 @@ async fn run_attempt(app: &AppHandle, device_id: &str) -> (bool, anyhow::Error) 
     }
     .await;
     let err = match result {
-        Ok(()) => anyhow::anyhow!("The band disconnected."),
+        Ok(()) => anyhow::anyhow!("Band disconnected"),
         Err(e) => e,
     };
     (reached.load(Ordering::Relaxed), err)
@@ -234,7 +246,7 @@ fn on_heart_rate(app: &AppHandle, bpm: u16) {
 #[tauri::command]
 async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.stop_session().await;
-    emit_status(&app, "disconnected", "Disconnected.");
+    emit_status(&app, "disconnected", "Disconnected");
     Ok(())
 }
 
@@ -254,7 +266,7 @@ fn main() {
                 osc,
                 adapter: Default::default(),
                 session: Default::default(),
-                status: Mutex::new(Status { phase: "idle", message: "Ready.".into() }),
+                status: Mutex::new(Status { phase: "idle", message: "Ready".into(), detail: String::new() }),
             });
             if let Some(id) = auto_device {
                 tauri::async_runtime::spawn(start_session(app.handle().clone(), id));
