@@ -7,7 +7,14 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
+  <canvas id="chart"></canvas>
+
   <main>
+    <section id="hr-view" class="hidden">
+      <h1 id="heartrate"><span id="hr">-</span><span class="unit">BPM</span></h1>
+      <button id="disconnect" class="secondary">Disconnect</button>
+    </section>
+
     <section id="setup">
       <label for="auth-key">Auth key</label>
       <div class="row">
@@ -18,6 +25,12 @@
       <p class="hint">32 hex characters. See the README for how to get it (Gadgetbridge / huami-token).</p>
 
       <label class="check"><input type="checkbox" id="legacy" /> Older device (Mi Band 4/5)</label>
+
+      <div class="row">
+        <button id="scan">Scan for bands</button>
+      </div>
+      <ul id="devices"></ul>
+      <p class="hint">Turn Bluetooth off on your phone first, or the band will not answer.</p>
     </section>
 
     <section id="options">
