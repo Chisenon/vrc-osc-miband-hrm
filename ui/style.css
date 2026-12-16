@@ -103,6 +103,7 @@ summary { cursor: pointer; }
 .status { margin: 0; padding: 8px 10px; border-left: 3px solid var(--border); color: var(--muted); }
 .status.measuring { border-color: var(--ok); color: var(--fg); }
 .status.connecting, .status.authenticating { border-color: dodgerblue; color: var(--fg); }
+.status.reconnecting { border-color: orange; color: var(--fg); }
 .status.error { border-color: var(--accent); color: #ff8a8a; }
 
 .hidden { display: none !important; }

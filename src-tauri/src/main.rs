@@ -4,18 +4,24 @@
 //!   config_dir, settings  saved settings and their folder
 //!   osc                   OscSender
 //!   adapter               Bluetooth adapter, opened on first use
-//!   found                 devices from the last scan, by id
-//!   session               running band session (task + peripheral)
+//!   session               running supervisor task and its device id
 //!   stop_session()        aborts it and disconnects the band
 //!
 //! Commands (called from ui/main.js)
 //!   get_settings, save_settings (validates the key, port and chatbox length)
 //!   scan        8 s scan, emits "devices" while scanning
-//!   connect     starts a session with a scanned device
+//!   connect     starts supervise() for a device id
 //!   disconnect
 //!
+//! supervise      runs sessions until stopped: after a disconnect, timeout or
+//!                missing heart rate it waits RETRY_DELAYS and reconnects;
+//!                Fatal errors (rejected key, unsupported device) stop it
+//! run_attempt    finds the band (FIND_TIMEOUT), then runs one session;
+//!                returns whether it got as far as measuring
+//!
 //! Events to the UI
-//!   status {phase, message}  connecting | authenticating | measuring | disconnected | error
+//!   status {phase, message}  connecting | authenticating | measuring | reconnecting
+//!                            | disconnected | error
 //!   heartrate                bpm
 //!   devices                  [DeviceInfo]
 //!
@@ -30,13 +36,13 @@ mod miband;
 mod osc;
 mod settings;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use btleplug::api::Peripheral as _;
-use btleplug::platform::{Adapter, Peripheral};
+use btleplug::platform::Adapter;
 use serde::Serialize;
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -45,14 +51,15 @@ use ble::{DeviceInfo, SessionEvent};
 use settings::Settings;
 
 const SCAN_TIME: Duration = Duration::from_secs(8);
+const FIND_TIMEOUT: Duration = Duration::from_secs(15);
+const RETRY_DELAYS: [u64; 4] = [2, 5, 10, 15];
 
 struct AppState {
     config_dir: PathBuf,
     settings: Mutex<Settings>,
     osc: osc::OscSender,
     adapter: tokio::sync::Mutex<Option<Adapter>>,
-    found: tokio::sync::Mutex<HashMap<String, Peripheral>>,
-    session: tokio::sync::Mutex<Option<(JoinHandle<()>, Peripheral)>>,
+    session: tokio::sync::Mutex<Option<(JoinHandle<()>, String)>>,
 }
 
 impl AppState {
@@ -65,9 +72,14 @@ impl AppState {
     }
 
     async fn stop_session(&self) {
-        if let Some((task, p)) = self.session.lock().await.take() {
+        if let Some((task, id)) = self.session.lock().await.take() {
             task.abort();
-            p.disconnect().await.ok();
+            let adapter = self.adapter.lock().await.clone();
+            if let Some(adapter) = adapter {
+                if let Ok(Some(p)) = ble::known_device(&adapter, &id).await {
+                    p.disconnect().await.ok();
+                }
+            }
         }
     }
 }
@@ -107,52 +119,68 @@ fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), S
 #[tauri::command]
 async fn scan(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<DeviceInfo>, String> {
     let adapter = state.adapter().await?;
-    let found = ble::scan(&adapter, SCAN_TIME, |devices| {
+    ble::scan(&adapter, SCAN_TIME, |devices| {
         app.emit("devices", devices).ok();
     })
     .await
-    .map_err(|e| format!("{e:#}"))?;
-    let mut map = state.found.lock().await;
-    map.clear();
-    let mut list = Vec::new();
-    for (info, p) in found {
-        map.insert(info.id.clone(), p);
-        list.push(info);
-    }
-    Ok(list)
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
 async fn connect(app: AppHandle, state: State<'_, AppState>, device_id: String) -> Result<(), String> {
-    let (key, legacy) = {
-        let s = state.settings.lock().unwrap();
-        (miband::parse_auth_key(&s.auth_key)?, s.legacy_auth)
-    };
-    let peripheral = state
-        .found
-        .lock()
-        .await
-        .get(&device_id)
-        .cloned()
-        .ok_or("That device is no longer in the list. Scan again.")?;
-    let adapter = state.adapter().await?;
+    miband::parse_auth_key(&state.settings.lock().unwrap().auth_key)?;
     state.stop_session().await;
-
-    let task_app = app.clone();
-    let p = peripheral.clone();
-    let task = tauri::async_runtime::spawn(async move {
-        let app = task_app;
-        let on_event = |event: SessionEvent| match event {
-            SessionEvent::Status(phase, msg) => emit_status(&app, phase, msg),
-            SessionEvent::HeartRate(bpm) => on_heart_rate(&app, bpm),
-        };
-        match ble::run_session(adapter, p, key, legacy, on_event).await {
-            Ok(()) => emit_status(&app, "disconnected", "Disconnected."),
-            Err(e) => emit_status(&app, "error", format!("{e:#}")),
-        }
-    });
-    *state.session.lock().await = Some((task, peripheral));
+    let task = tauri::async_runtime::spawn(supervise(app.clone(), device_id.clone()));
+    *state.session.lock().await = Some((task, device_id));
     Ok(())
+}
+
+async fn supervise(app: AppHandle, device_id: String) {
+    let mut failures = 0usize;
+    loop {
+        let (reached_measuring, err) = run_attempt(&app, &device_id).await;
+        if ble::is_fatal(&err) {
+            emit_status(&app, "error", format!("{err:#}"));
+            return;
+        }
+        failures = if reached_measuring { 0 } else { failures + 1 };
+        let wait = RETRY_DELAYS[failures.min(RETRY_DELAYS.len() - 1)];
+        emit_status(&app, "reconnecting", format!("{err:#} Reconnecting in {wait} s…"));
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+}
+
+async fn run_attempt(app: &AppHandle, device_id: &str) -> (bool, anyhow::Error) {
+    let reached = AtomicBool::new(false);
+    let result = async {
+        let state = app.state::<AppState>();
+        let (key, legacy) = {
+            let s = state.settings.lock().unwrap();
+            let key = miband::parse_auth_key(&s.auth_key).map_err(ble::Fatal)?;
+            (key, s.legacy_auth)
+        };
+        let adapter = state.adapter().await.map_err(|e| anyhow::anyhow!(e))?;
+        emit_status(app, "connecting", "Looking for the band…");
+        let p = ble::find_device(&adapter, device_id, FIND_TIMEOUT)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("The band was not found. Is it nearby?"))?;
+        let on_event = |event: SessionEvent| match event {
+            SessionEvent::Status(phase, msg) => {
+                if phase == "measuring" {
+                    reached.store(true, Ordering::Relaxed);
+                }
+                emit_status(app, phase, msg)
+            }
+            SessionEvent::HeartRate(bpm) => on_heart_rate(app, bpm),
+        };
+        ble::run_session(adapter, p, key, legacy, on_event).await
+    }
+    .await;
+    let err = match result {
+        Ok(()) => anyhow::anyhow!("The band disconnected."),
+        Err(e) => e,
+    };
+    (reached.load(Ordering::Relaxed), err)
 }
 
 fn on_heart_rate(app: &AppHandle, bpm: u16) {
@@ -187,7 +215,6 @@ fn main() {
                 settings: Mutex::new(settings),
                 osc,
                 adapter: Default::default(),
-                found: Default::default(),
                 session: Default::default(),
             });
             Ok(())

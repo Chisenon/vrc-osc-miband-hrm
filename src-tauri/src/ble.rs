@@ -2,6 +2,7 @@
 //!
 //! Constants
 //!   CONNECT_TIMEOUT 20 s, AUTH_TIMEOUT 30 s, PING_INTERVAL 12 s
+//!   HR_TIMEOUT 45 s   no heart rate for this long = connection stalled
 //!
 //! Functions
 //!   first_adapter()          first Bluetooth adapter
@@ -9,15 +10,19 @@
 //!   seen_devices(a)          devices found so far, likely bands first;
 //!                            unnamed devices that are not bands are skipped
 //!   scan(a, duration, cb)    scans, calling cb whenever the list changes
+//!   known_device(a, id)      a device already seen, by id (no scan)
+//!   find_device(a, id, t)    known_device, or scan up to t for it
 //!   run_session(...)         connect, authenticate, stream heart rate;
 //!                            always disconnects the band at the end
 //!   session(...)             the body of run_session
 //!   write(p, char, data)     with response if the characteristic supports it
 //!   is_disconnect(event, p)  true when this band disconnected
+//!   is_fatal(err)            true for errors retrying cannot fix
 //!
 //! Types
 //!   DeviceInfo    id (address), name, rssi, likely (advertises 0xFEE0 or band-like name)
 //!   SessionEvent  Status(phase, message) | HeartRate(bpm)
+//!   Fatal         error for a rejected auth key or an unsupported device
 //!   Auth          LegacyAuth or ChunkedAuth
 //!   Chars         the band's characteristics, looked up by UUID
 //!
@@ -41,6 +46,22 @@ use crate::miband::{self, AuthStep, ChunkedAuth, LegacyAuth};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_INTERVAL: Duration = Duration::from_secs(12);
+const HR_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Debug)]
+pub struct Fatal(pub String);
+
+impl std::fmt::Display for Fatal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Fatal {}
+
+pub fn is_fatal(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Fatal>().is_some()
+}
 
 pub async fn first_adapter() -> Result<Adapter> {
     let manager = Manager::new().await.context("Bluetooth is not available")?;
@@ -68,7 +89,7 @@ async fn ensure_powered_on(adapter: &Adapter) -> Result<()> {
     Ok(())
 }
 
-pub async fn seen_devices(adapter: &Adapter) -> Result<Vec<(DeviceInfo, Peripheral)>> {
+pub async fn seen_devices(adapter: &Adapter) -> Result<Vec<DeviceInfo>> {
     let mut out = Vec::new();
     for p in adapter.peripherals().await? {
         let Some(props) = p.properties().await? else { continue };
@@ -85,9 +106,9 @@ pub async fn seen_devices(adapter: &Adapter) -> Result<Vec<(DeviceInfo, Peripher
             rssi: props.rssi,
             likely,
         };
-        out.push((info, p));
+        out.push(info);
     }
-    out.sort_by(|(a, _), (b, _)| b.likely.cmp(&a.likely).then(b.rssi.cmp(&a.rssi)));
+    out.sort_by(|a, b| b.likely.cmp(&a.likely).then(b.rssi.cmp(&a.rssi)));
     Ok(out)
 }
 
@@ -95,7 +116,7 @@ pub async fn scan(
     adapter: &Adapter,
     duration: Duration,
     on_update: impl Fn(&[DeviceInfo]),
-) -> Result<Vec<(DeviceInfo, Peripheral)>> {
+) -> Result<Vec<DeviceInfo>> {
     ensure_powered_on(adapter).await?;
     adapter.start_scan(ScanFilter::default()).await.context("Could not start scanning")?;
     let start = tokio::time::Instant::now();
@@ -103,14 +124,34 @@ pub async fn scan(
     while start.elapsed() < duration {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let found = seen_devices(adapter).await?;
-        let ids: BTreeSet<_> = found.iter().map(|(d, _)| d.id.clone()).collect();
+        let ids: BTreeSet<_> = found.iter().map(|d| d.id.clone()).collect();
         if ids != last_ids {
             last_ids = ids;
-            on_update(&found.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>());
+            on_update(&found);
         }
     }
     adapter.stop_scan().await.ok();
     seen_devices(adapter).await
+}
+
+pub async fn known_device(adapter: &Adapter, id: &str) -> Result<Option<Peripheral>> {
+    Ok(adapter.peripherals().await?.into_iter().find(|p| p.address().to_string() == id))
+}
+
+pub async fn find_device(adapter: &Adapter, id: &str, timeout: Duration) -> Result<Option<Peripheral>> {
+    ensure_powered_on(adapter).await?;
+    if let Some(p) = known_device(adapter, id).await? {
+        return Ok(Some(p));
+    }
+    adapter.start_scan(ScanFilter::default()).await.context("Could not start scanning")?;
+    let start = tokio::time::Instant::now();
+    let mut found = None;
+    while found.is_none() && start.elapsed() < timeout {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        found = known_device(adapter, id).await?;
+    }
+    adapter.stop_scan().await.ok();
+    Ok(found)
 }
 
 pub enum SessionEvent {
@@ -139,7 +180,7 @@ impl Chars {
         self.0
             .iter()
             .find(|c| c.uuid == uuid)
-            .ok_or_else(|| anyhow!("This device has no characteristic {uuid}. Is it a supported band?"))
+            .ok_or_else(|| anyhow!(Fatal(format!("This device has no characteristic {uuid}. Is it a supported band?"))))
     }
 }
 
@@ -225,7 +266,7 @@ async fn session(
                         }
                     }
                     AuthStep::Authenticated => break,
-                    AuthStep::Failed(msg) => bail!(msg),
+                    AuthStep::Failed(msg) => bail!(Fatal(msg)),
                 }
             }
             e = central_events.next() => {
@@ -253,15 +294,21 @@ async fn session(
 
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
+    let watchdog = tokio::time::sleep(HR_TIMEOUT);
+    tokio::pin!(watchdog);
     loop {
         tokio::select! {
             n = notes.next() => {
                 let n = n.ok_or_else(|| anyhow!("The connection to the band was lost."))?;
                 if n.uuid == miband::CHAR_HR_MEASURE {
+                    watchdog.as_mut().reset(tokio::time::Instant::now() + HR_TIMEOUT);
                     if let Some(bpm) = miband::parse_heart_rate(&n.value) {
                         emit(SessionEvent::HeartRate(bpm));
                     }
                 }
+            }
+            _ = &mut watchdog => {
+                bail!("No heart rate from the band for {} s.", HR_TIMEOUT.as_secs());
             }
             _ = ping.tick() => {
                 write(p, control, &miband::HR_PING).await.context("The connection to the band was lost")?;
@@ -277,12 +324,21 @@ async fn session(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fatal_survives_context() {
+        use anyhow::Context;
+        let err: anyhow::Result<()> = Err(anyhow::anyhow!(super::Fatal("rejected".into())));
+        let err = err.context("while authenticating").unwrap_err();
+        assert!(super::is_fatal(&err));
+        assert!(!super::is_fatal(&anyhow::anyhow!("timed out")));
+    }
+
     #[tokio::test]
     #[ignore]
     async fn scan_real_adapter() {
         let adapter = super::first_adapter().await.unwrap();
         let found = super::scan(&adapter, std::time::Duration::from_secs(6), |_| {}).await.unwrap();
-        for (d, _) in &found {
+        for d in &found {
             println!("{d:?}");
         }
     }

@@ -4,7 +4,8 @@
 //           every input saves on change
 // Scan      scan button -> command scan; renderDevices(list) (textContent only)
 // Session   connect(id) -> command connect; disconnect button -> command disconnect
-//           showConnected(on) switches between the setup and the big bpm view
+//           showConnected(on) switches between the setup and the big bpm view;
+//           ACTIVE phases (incl. reconnecting) keep the bpm view
 // Events    devices, status {phase, message}, heartrate (bpm, 0 = no reading)
 // chart     canvas line of the last 30 bpm values, push(v)
 // Helpers   $ (querySelector), el (elements), setStatus(phase, message)
@@ -133,6 +134,8 @@ async function connect(deviceId) {
 
 el.disconnect.addEventListener("click", () => invoke("disconnect"));
 
+const ACTIVE = ["connecting", "authenticating", "measuring", "reconnecting"];
+
 function showConnected(on) {
   el.setup.classList.toggle("hidden", on);
   el.hrView.classList.toggle("hidden", !on);
@@ -143,8 +146,8 @@ listen("devices", (e) => renderDevices(e.payload));
 listen("status", (e) => {
   const { phase, message } = e.payload;
   setStatus(phase, message);
-  showConnected(phase === "connecting" || phase === "authenticating" || phase === "measuring");
-  if (phase === "disconnected" || phase === "error") el.hr.textContent = "-";
+  showConnected(ACTIVE.includes(phase));
+  if (phase !== "measuring") el.hr.textContent = "-";
 });
 
 listen("heartrate", (e) => {
