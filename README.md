@@ -18,15 +18,32 @@ It was recently discovered that the app can support not only Mi band 4/5, but ma
 - Amazfit Band 5/Bip S Lite
 
 ## Requirements
-1. PC on Windows with Bluetooth 4.0 or higher
-2. Browser that supports Web Bluetooth API ([Like Chrome](https://google.com/chrome))
+1. Windows 10/11 PC with Bluetooth 4.0 or higher
+2. [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (already installed on Windows 11 and most Windows 10 PCs)
 
 ## Usage
-1. First and most complicated step is to get auth key of your device. (For more information - please visit https://freemyband.com/ or https://github.com/argrento/huami-token if you experienced with python)
-2. Download and launch [vrc-osc-hrm.exe](https://github.com/vard88508/vrc-osc-miband-hrm/releases) or if you don't trust me - Download this repository and run it trough node-js
-3. Enter your auth key and click Connect (Make sure you turned off bluetooth on your phone)
-4. Pair your smartwatch/fitness tracker with browser
-5. Wait about ~15s and done! Now you sending data about your heart rate to VRChat (Don't forget to turn on OSC in Action menu)
+1. Get the auth key of your device. (See https://freemyband.com/, [Gadgetbridge's guide](https://codeberg.org/Freeyourgadget/Gadgetbridge/wiki/Huami-Server-Pairing), or https://github.com/argrento/huami-token if you are comfortable with Python)
+2. Download and launch the app from [Releases](https://github.com/vard88508/vrc-osc-miband-hrm/releases), or build it yourself (see below)
+3. Enter your auth key. Tick "Older device" for Mi Band 4/5 and similar
+4. Turn off Bluetooth on your phone, click **Scan for bands** and **Connect** next to your band (bands are outlined in red)
+5. Wait about 15 s and you're done! Your heart rate is now sent to VRChat (don't forget to turn on OSC in the Action menu)
+
+Settings are stored in `%APPDATA%\com.vrc-osc-miband-hrm.app\settings.json`. The auth key is stored there in plain text, so don't share that file.
+
+## How it works
+Version 2 is a native [Tauri](https://tauri.app) app written in Rust. It replaces the old Node.js server + browser page:
+- Bluetooth LE is handled in Rust with [btleplug](https://github.com/deviceplug/btleplug), so no browser or Web Bluetooth is needed
+- OSC is sent over UDP to `127.0.0.1:9000` only. The app opens no network ports (the old version ran a WebSocket server that anything on your network or any website could send chatbox messages through)
+- The page is bundled into the app with a strict Content Security Policy; nothing is loaded from the internet
+
+## Building from source
+Install [Rust](https://rustup.rs) (MSVC toolchain on Windows), then:
+```
+cd src-tauri
+cargo test             # unit tests (crypto, protocol, OSC)
+cargo build --release  # -> src-tauri/target/release/vrc-osc-miband-hrm.exe
+```
+The Tauri CLI is only needed to make an installer: `cargo install tauri-cli` then `cargo tauri build`.
 
 ## Example Avatar
 As some of you asked - I made [Example_Avatar.unitypackage](https://github.com/vard88508/vrc-osc-miband-hrm/raw/main/Example_Avatar.unitypackage) (which is also requires RED_SIM's [Simple counter shader](https://patreon.com/posts/simple-counter-62864361)) to show how `Heartrate` parameter works on avatar side.
