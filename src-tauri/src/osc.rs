@@ -1,4 +1,24 @@
-//! Sends heart rate to VRChat over OSC (UDP, loopback only).
+//! osc.rs - sends heart rate to VRChat over OSC (UDP to 127.0.0.1 only).
+//!
+//! Constants
+//!   VRCHAT_OSC_PORT   default VRChat OSC port (9000)
+//!   CHATBOX_INTERVAL  min gap between chatbox messages (1.3 s, VRChat rate limit)
+//!
+//! Functions
+//!   heart_rate_packets(bpm)  the three avatar parameters:
+//!                              Heartrate  float -1..1 (bpm/127-1, clamped)
+//!                              Heartrate2 float  0..1 (bpm/255)
+//!                              Heartrate3 int    bpm
+//!   chatbox_text(tpl, bpm)   replaces {HR} in the template, cut to 144 chars
+//!   chatbox_packet(text)     /chatbox/input message, sent immediately (no keyboard)
+//!   message / target         helpers: encode one message / loopback address
+//!   chatbox_loop             background task sending the newest chatbox text
+//!
+//! OscSender (cloneable)
+//!   new(port)                binds a UDP socket and starts chatbox_loop
+//!   set_port(port)           changes the target port
+//!   send_heart_rate(bpm)     sends the three parameters
+//!   send_chatbox(text)       queues text; only the newest is kept so it never lags
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -8,10 +28,8 @@ use std::time::Duration;
 use rosc::{encoder, OscMessage, OscPacket, OscType};
 use tokio::sync::watch;
 
-/// VRChat listens for OSC on this port by default.
 pub const VRCHAT_OSC_PORT: u16 = 9000;
 
-/// VRChat rate limits the chatbox; one message per 1.3 s stays under it.
 const CHATBOX_INTERVAL: Duration = Duration::from_millis(1300);
 
 fn message(addr: &str, args: Vec<OscType>) -> Vec<u8> {
@@ -19,28 +37,20 @@ fn message(addr: &str, args: Vec<OscType>) -> Vec<u8> {
         .expect("OSC message encodes")
 }
 
-/// The three avatar parameters, in the same scaling as the original app.
 pub fn heart_rate_packets(bpm: u8) -> [Vec<u8>; 3] {
     let bpm_f = bpm as f32;
     [
-        // -1..1 over 0..255 bpm (for number displays)
         message("/avatar/parameters/Heartrate", vec![OscType::Float((bpm_f / 127.0 - 1.0).clamp(-1.0, 1.0))]),
-        // 0..1 over 0..255 bpm (for animation speed)
         message("/avatar/parameters/Heartrate2", vec![OscType::Float(bpm_f / 255.0)]),
-        // raw bpm as int
         message("/avatar/parameters/Heartrate3", vec![OscType::Int(bpm as i32)]),
     ]
 }
 
-/// Fills `{HR}` in the user's template.
 pub fn chatbox_text(template: &str, bpm: u8) -> String {
-    // VRChat caps chatbox messages at 144 characters.
-    let text: String = template.replace("{HR}", &bpm.to_string()).chars().take(144).collect();
-    text
+    template.replace("{HR}", &bpm.to_string()).chars().take(144).collect()
 }
 
 pub fn chatbox_packet(text: &str) -> Vec<u8> {
-    // `true` sends it straight away instead of opening the keyboard.
     message("/chatbox/input", vec![OscType::String(text.to_string()), OscType::Bool(true)])
 }
 
@@ -73,14 +83,11 @@ impl OscSender {
         }
     }
 
-    /// Queues a chatbox message. Only the newest one is kept, so a slow
-    /// chatbox never falls behind the live heart rate.
     pub fn send_chatbox(&self, text: String) {
         self.chatbox_tx.send_replace(Some(text));
     }
 }
 
-/// Always loopback: nothing is ever sent off this computer.
 fn target(port: &AtomicU16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port.load(Ordering::Relaxed)))
 }
@@ -121,8 +128,6 @@ mod tests {
         let c = decode(&c);
         assert_eq!(c.addr, "/avatar/parameters/Heartrate3");
         assert_eq!(c.args, vec![OscType::Int(127)]);
-
-        // Heartrate stays within -1..1 at the ends.
         assert_eq!(decode(&heart_rate_packets(0)[0]).args, vec![OscType::Float(-1.0)]);
         assert_eq!(decode(&heart_rate_packets(255)[0]).args, vec![OscType::Float(1.0)]);
     }

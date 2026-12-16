@@ -1,14 +1,33 @@
-//! Cryptography used by the Huami authentication protocols.
+//! crypto.rs - cryptography for the Huami (Mi Band) authentication.
 //!
-//! * AES-128 on a single 16-byte block (the old web app used aes-js in CBC mode
-//!   with a zero IV on exactly one block, which is the same as ECB).
-//! * ECDH over the binary curve sect163r2 (NIST B-163). This is a port of
-//!   kokke/tiny-ECDH-c, which the old web app shipped as `ecdh.wasm`. The Mi Band 6
-//!   expects keys in the same layout: little-endian 32-bit words, 24 bytes per
-//!   coordinate.
+//! AES-128 on one 16-byte block (the old app used aes-js CBC with a zero IV on
+//! one block, which equals ECB).
+//! ECDH on sect163r2 (NIST B-163), ported from kokke/tiny-ECDH-c (the old
+//! ecdh.wasm). Keys are little-endian u32 words, 24 bytes per coordinate.
+//! Not constant-time, like the original; used only for the band handshake.
 //!
-//! The ECDH output is used only to derive the session key for the band's
-//! handshake. It is not constant-time, like the original.
+//! Constants
+//!   ECC_PRV_KEY_SIZE / ECC_PUB_KEY_SIZE  24 / 48 bytes
+//!   CURVE_DEGREE, POLYNOMIAL             field GF(2^163), x^163+x^7+x^6+x^3+1
+//!   COEFF_B, BASE_X, BASE_Y, BASE_ORDER  curve parameters (a = 1)
+//!
+//! Field elements (Elem = [u32; 6])
+//!   get_bit, clr_bit, is_zero, is_one, degree (highest set bit + 1), lshift
+//!   add (xor), mul (mod POLYNOMIAL), inv
+//!
+//! Point (x, y; all zero = point at infinity)
+//!   double, add_assign, mul_scalar (double-and-add)
+//!   on_curve  checks y^2 + xy = x^3 + x^2 + b
+//!   from_bytes / to_bytes, elem_from_bytes / elem_to_bytes
+//!
+//! Public
+//!   aes128_encrypt_block(key, block)
+//!   KeyPair::from_random(bytes)  like ecdh_generate_keys: None if the bytes are
+//!                                too small; clears the bits above the order
+//!   KeyPair::generate()          from the OS random number generator
+//!   KeyPair::shared_secret(pub)  None if pub is not a point on the curve
+//!
+//! Tests compare with vectors made by the original ecdh.wasm (tests/ecdh_vectors.json).
 
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
 use aes::Aes128;
@@ -16,7 +35,6 @@ use aes::Aes128;
 pub const ECC_PRV_KEY_SIZE: usize = 24;
 pub const ECC_PUB_KEY_SIZE: usize = 2 * ECC_PRV_KEY_SIZE;
 
-/// Encrypts one 16-byte block with AES-128.
 pub fn aes128_encrypt_block(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
     let cipher = Aes128::new(GenericArray::from_slice(key));
     let mut b = GenericArray::clone_from_slice(block);
@@ -50,7 +68,6 @@ fn is_zero(x: &Elem) -> bool {
     x.iter().all(|&w| w == 0)
 }
 
-/// Index of the highest set bit plus one (0 for zero).
 fn degree(x: &Elem) -> i32 {
     for i in (0..NWORDS).rev() {
         if x[i] != 0 {
@@ -144,7 +161,7 @@ impl Point {
         l = add(&l, &self.x);
         let mut y = mul(&self.x, &self.x);
         let mut x = mul(&l, &l);
-        l[0] ^= 1; // coeff_a == 1
+        l[0] ^= 1;
         x = add(&x, &l);
         l = mul(&l, &x);
         y = add(&y, &l);
@@ -174,7 +191,7 @@ impl Point {
         let mut d = mul(&c, &c);
         d = add(&d, &c);
         d = add(&d, &b);
-        d[0] ^= 1; // coeff_a == 1
+        d[0] ^= 1;
         let x1 = add(&self.x, &d);
         a = mul(&x1, &c);
         a = add(&a, &d);
@@ -193,12 +210,11 @@ impl Point {
         acc
     }
 
-    /// y^2 + x*y == x^3 + a*x^2 + b
     fn on_curve(&self) -> bool {
         let (x, y) = (&self.x, &self.y);
-        let mut a = mul(x, x); // x^2
-        let b = mul(&a, x); // x^3
-        a = add(&a, &b); // x^3 + x^2   (a == 1)
+        let mut a = mul(x, x);
+        let b = mul(&a, x);
+        a = add(&a, &b);
         a = add(&a, &COEFF_B);
         let b = add(&mul(y, y), &mul(x, y));
         a == b
@@ -235,21 +251,17 @@ fn elem_to_bytes(e: &Elem) -> [u8; ECC_PRV_KEY_SIZE] {
     out
 }
 
-/// An ECDH key pair on sect163r2.
 pub struct KeyPair {
     private: Elem,
     pub public: [u8; ECC_PUB_KEY_SIZE],
 }
 
 impl KeyPair {
-    /// Builds a key pair from 24 random bytes, as `ecdh_generate_keys` does.
-    /// Returns `None` when the bytes are too small to be a safe key.
     pub fn from_random(bytes: &[u8; ECC_PRV_KEY_SIZE]) -> Option<KeyPair> {
         let mut private = elem_from_bytes(bytes);
         if degree(&private) < (CURVE_DEGREE / 2) as i32 {
             return None;
         }
-        // Clear the bits above the order so that 1 <= key < n.
         for i in (degree(&BASE_ORDER) as u32 - 1)..NBITS {
             clr_bit(&mut private, i);
         }
@@ -257,7 +269,6 @@ impl KeyPair {
         Some(KeyPair { private, public })
     }
 
-    /// Makes a key pair from the operating system's random number generator.
     pub fn generate() -> anyhow::Result<KeyPair> {
         loop {
             let mut bytes = [0u8; ECC_PRV_KEY_SIZE];
@@ -268,8 +279,6 @@ impl KeyPair {
         }
     }
 
-    /// Computes the shared point with the other side's public key.
-    /// Returns `None` when that key is not a valid point on the curve.
     pub fn shared_secret(&self, other_public: &[u8; ECC_PUB_KEY_SIZE]) -> Option<[u8; ECC_PUB_KEY_SIZE]> {
         let p = Point::from_bytes(other_public);
         if p.is_zero() || !p.on_curve() {
@@ -283,7 +292,6 @@ impl KeyPair {
 mod tests {
     use super::*;
 
-    /// Vectors produced by the original `ecdh.wasm` of the Node.js version.
     const VECTORS: &str = include_str!("../tests/ecdh_vectors.json");
 
     fn arr<const N: usize>(v: &serde_json::Value) -> [u8; N] {
@@ -303,7 +311,6 @@ mod tests {
             assert_eq!(b.public, arr::<48>(&v["pub_b"]));
             let s_ab = a.shared_secret(&b.public).expect("valid point");
             assert_eq!(s_ab, arr::<48>(&v["shared"]));
-            // And the other direction gives the same secret.
             assert_eq!(b.shared_secret(&a.public).unwrap(), s_ab);
         }
     }

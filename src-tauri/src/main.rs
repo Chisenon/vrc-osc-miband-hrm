@@ -1,6 +1,12 @@
+//! main.rs - Tauri app entry point (work in progress).
+//!
+//! Modules
+//!   crypto  ECDH / AES for the band authentication
+//!   osc     OSC sender to VRChat
+//! Both are unused until the Bluetooth code is added, so dead_code is allowed.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-// Used by the Bluetooth code added later.
 #[allow(dead_code)]
 mod crypto;
 #[allow(dead_code)]
