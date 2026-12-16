@@ -11,6 +11,11 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+serde_json = "1"
+aes = "0.8"
+getrandom = { version = "0.2", features = ["std"] }
+hex = "0.4"
+anyhow = "1"
 
 [features]
 # Always embed the frontend so a plain `cargo build` produces a working app
