@@ -17,11 +17,12 @@ Mi Band 4/5/6, Amazfit Band 5 / Bip S Lite. Other devices that use the Amazfit o
 Needs Windows 10/11 with Bluetooth.
 1. Get your band's auth key ([freemyband.com](https://freemyband.com/), [Gadgetbridge guide](https://codeberg.org/Freeyourgadget/Gadgetbridge/wiki/Huami-Server-Pairing) or [huami-token](https://github.com/argrento/huami-token))
 2. Download the app from [Releases](https://github.com/Chisenon/vrc-osc-miband-hrm/releases) and run it
-3. Enter the auth key (tick "Older device" for Mi Band 4/5)
-4. Turn off Bluetooth on your phone, click **Scan for bands**, then **Connect**
+3. Enter the auth key (tick "Mi Band 4/5" for those bands)
+4. Turn off Bluetooth on your phone, click **Scan**, then **Connect**
 5. Turn on OSC in VRChat's Action menu
 
 After the first connection the app connects to the same band on startup and reconnects by itself if the connection drops.
+Minimize the window to keep it running in the tray.
 
 ## Build
 Install [Rust](https://rustup.rs), then:

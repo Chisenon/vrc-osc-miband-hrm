@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VRC OSC HRM",
-  "version": "2.0.0",
   "identifier": "com.vrc-osc-miband-hrm.app",
   "build": {
     "frontendDist": "../ui"

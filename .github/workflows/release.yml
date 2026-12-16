@@ -1,0 +1,63 @@
+# release.yml - publishes a GitHub Release whenever the app version changes.
+#
+# Version  read from `version` in src-tauri/Cargo.toml (the only place it is set;
+#          tauri.conf.json has none, so Tauri uses this one too)
+# Trigger  push to main that touches src-tauri/Cargo.toml, or run by hand (Actions tab)
+# Steps    if tag v<version> does not exist yet:
+#          stable Rust -> cargo test -> cargo build --release
+#          -> creates tag + Release v<version> with vrc-osc-hrm.exe and generated notes
+#          if the tag exists (e.g. only dependencies changed), nothing is built
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [src-tauri/Cargo.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "v$version is already released"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.version.outputs.exists == 'false'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.version.outputs.exists == 'false'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - if: steps.version.outputs.exists == 'false'
+        run: cargo test
+      - if: steps.version.outputs.exists == 'false'
+        run: cargo build --release
+      - if: steps.version.outputs.exists == 'false'
+        run: Copy-Item target/release/vrc-osc-miband-hrm.exe vrc-osc-hrm.exe
+
+      - if: steps.version.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          files: src-tauri/vrc-osc-hrm.exe
+          generate_release_notes: true

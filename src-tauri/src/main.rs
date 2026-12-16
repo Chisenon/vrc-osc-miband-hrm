@@ -38,6 +38,9 @@
 //!
 //! on_heart_rate  emits to the UI and sends OSC (and the chatbox if enabled);
 //!                0 bpm means no reading yet, so nothing is sent
+//!
+//! Tray (tray.rs): the tray tooltip shows the bpm or the status; the app keeps
+//! running while the window is minimized to the tray.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -46,6 +49,7 @@ mod crypto;
 mod miband;
 mod osc;
 mod settings;
+mod tray;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +60,7 @@ use btleplug::api::Peripheral as _;
 use btleplug::platform::Adapter;
 use serde::Serialize;
 use tauri::async_runtime::JoinHandle;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 use ble::{DeviceInfo, SessionEvent};
 use settings::Settings;
@@ -112,6 +116,9 @@ fn emit_error(app: &AppHandle, phase: &'static str, message: String, err: &anyho
 }
 
 fn emit_status_detail(app: &AppHandle, phase: &'static str, message: String, detail: String) {
+    if phase != "measuring" {
+        tray::set_tooltip(app, &format!("VRC OSC HRM · {message}"));
+    }
     let status = Status { phase, message, detail };
     *app.state::<AppState>().status.lock().unwrap() = status.clone();
     app.emit("status", status).ok();
@@ -235,6 +242,7 @@ fn on_heart_rate(app: &AppHandle, bpm: u16) {
         return;
     }
     let bpm = bpm.min(255) as u8;
+    tray::set_tooltip(app, &format!("VRC OSC HRM · {bpm} bpm"));
     let state = app.state::<AppState>();
     state.osc.send_heart_rate(bpm);
     let s = state.settings.lock().unwrap();
@@ -268,12 +276,21 @@ fn main() {
                 session: Default::default(),
                 status: Mutex::new(Status { phase: "idle", message: "Ready".into(), detail: String::new() }),
             });
+            tray::setup(app)?;
             if let Some(id) = auto_device {
                 tauri::async_runtime::spawn(start_session(app.handle().clone(), id));
             }
             Ok(())
         })
+        .on_window_event(tray::on_window_event)
         .invoke_handler(tauri::generate_handler![get_settings, save_settings, get_status, scan, connect, disconnect])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            if let RunEvent::ExitRequested { api, code: None, .. } = event {
+                if tray::keep_running() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
