@@ -6,7 +6,10 @@
 // Session   connect(id) -> command connect; disconnect button -> command disconnect
 //           showConnected(on) switches between the setup and the big bpm view;
 //           ACTIVE phases (incl. reconnecting) keep the bpm view
-// Events    devices, status {phase, message}, heartrate (bpm, 0 = no reading)
+// Events    devices, status {phase, message} -> applyStatus, heartrate (bpm, 0 = no reading)
+//           sessionPhase = last phase; a scan that ends during a session
+//           leaves the status alone
+// Startup   loadSettings, then get_status (an auto-connect may already be running)
 // chart     canvas line of the last 30 bpm values, push(v)
 // Helpers   $ (querySelector), el (elements), setStatus(phase, message)
 
@@ -20,6 +23,7 @@ const el = {
   authKey: $("#auth-key"),
   toggleKey: $("#toggle-key"),
   legacy: $("#legacy"),
+  autoConnect: $("#auto-connect"),
   scan: $("#scan"),
   devices: $("#devices"),
   chatbox: $("#chatbox"),
@@ -34,6 +38,7 @@ const el = {
 };
 
 let settings = null;
+let sessionPhase = "idle";
 
 function setStatus(phase, message) {
   el.status.className = "status " + phase;
@@ -56,6 +61,7 @@ async function loadSettings() {
   settings = await invoke("get_settings");
   el.authKey.value = settings.authKey;
   el.legacy.checked = settings.legacyAuth;
+  el.autoConnect.checked = settings.autoConnect;
   el.chatbox.checked = settings.chatboxEnabled;
   el.chatboxTemplate.value = settings.chatboxTemplate;
   el.oscPort.value = settings.oscPort;
@@ -71,6 +77,7 @@ el.toggleKey.addEventListener("click", () => {
   el.toggleKey.textContent = show ? "Hide" : "Show";
 });
 el.legacy.addEventListener("change", () => save({ legacyAuth: el.legacy.checked }));
+el.autoConnect.addEventListener("change", () => save({ autoConnect: el.autoConnect.checked }));
 el.chatbox.addEventListener("change", () => {
   el.chatboxRow.classList.toggle("hidden", !el.chatbox.checked);
   save({ chatboxEnabled: el.chatbox.checked });
@@ -110,10 +117,11 @@ el.scan.addEventListener("click", async () => {
   setStatus("connecting", "Scanning… (8 s)");
   try {
     const devices = await invoke("scan");
+    if (ACTIVE.includes(sessionPhase)) return;
     renderDevices(devices);
     setStatus("", devices.length ? "Pick your band. Bands are outlined in red." : "No devices found. Is the band awake and nearby?");
   } catch (e) {
-    setStatus("error", String(e));
+    if (!ACTIVE.includes(sessionPhase)) setStatus("error", String(e));
   } finally {
     el.scan.disabled = false;
   }
@@ -143,12 +151,14 @@ function showConnected(on) {
 
 listen("devices", (e) => renderDevices(e.payload));
 
-listen("status", (e) => {
-  const { phase, message } = e.payload;
+function applyStatus({ phase, message }) {
+  sessionPhase = phase;
   setStatus(phase, message);
   showConnected(ACTIVE.includes(phase));
   if (phase !== "measuring") el.hr.textContent = "-";
-});
+}
+
+listen("status", (e) => applyStatus(e.payload));
 
 listen("heartrate", (e) => {
   const bpm = e.payload;
@@ -199,4 +209,7 @@ const chart = (() => {
   };
 })();
 
-loadSettings().catch((e) => setStatus("error", String(e)));
+loadSettings()
+  .then(() => invoke("get_status"))
+  .then(applyStatus)
+  .catch((e) => setStatus("error", String(e)));

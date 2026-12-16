@@ -28,6 +28,8 @@ It was recently discovered that the app can support not only Mi band 4/5, but ma
 4. Turn off Bluetooth on your phone, click **Scan for bands** and **Connect** next to your band (bands are outlined in red)
 5. Wait about 15 s and you're done! Your heart rate is now sent to VRChat (don't forget to turn on OSC in the Action menu)
 
+From then on the app connects to the same band by itself when it starts (untick "Connect to the last band on startup" to turn this off), and reconnects automatically if the connection drops or the heart rate stops for 45 s.
+
 Settings are stored in `%APPDATA%\com.vrc-osc-miband-hrm.app\settings.json`. The auth key is stored there in plain text, so don't share that file.
 
 ## How it works

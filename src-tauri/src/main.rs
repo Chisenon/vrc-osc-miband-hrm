@@ -5,13 +5,21 @@
 //!   osc                   OscSender
 //!   adapter               Bluetooth adapter, opened on first use
 //!   session               running supervisor task and its device id
+//!   status                last status sent to the UI
 //!   stop_session()        aborts it and disconnects the band
 //!
 //! Commands (called from ui/main.js)
-//!   get_settings, save_settings (validates the key, port and chatbox length)
+//!   get_settings, save_settings (validates the key, port and chatbox length;
+//!                                keeps last_device as the app saved it)
+//!   get_status  last status, for a UI that loads after events were sent
 //!   scan        8 s scan, emits "devices" while scanning
-//!   connect     starts supervise() for a device id
+//!   connect     start_session() for a device id
 //!   disconnect
+//!
+//! start_session   stops any running session and starts supervise()
+//! remember_device saves the device as last_device once it reaches measuring
+//! On startup, if auto_connect is on and last_device and the key are set,
+//! start_session(last_device) runs right away.
 //!
 //! supervise      runs sessions until stopped: after a disconnect, timeout or
 //!                missing heart rate it waits RETRY_DELAYS and reconnects;
@@ -60,6 +68,7 @@ struct AppState {
     osc: osc::OscSender,
     adapter: tokio::sync::Mutex<Option<Adapter>>,
     session: tokio::sync::Mutex<Option<(JoinHandle<()>, String)>>,
+    status: Mutex<Status>,
 }
 
 impl AppState {
@@ -91,7 +100,14 @@ struct Status {
 }
 
 fn emit_status(app: &AppHandle, phase: &'static str, message: impl Into<String>) {
-    app.emit("status", Status { phase, message: message.into() }).ok();
+    let status = Status { phase, message: message.into() };
+    *app.state::<AppState>().status.lock().unwrap() = status.clone();
+    app.emit("status", status).ok();
+}
+
+#[tauri::command]
+fn get_status(state: State<'_, AppState>) -> Status {
+    state.status.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -100,7 +116,7 @@ fn get_settings(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
+fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> Result<(), String> {
     if !settings.auth_key.trim().is_empty() {
         miband::parse_auth_key(&settings.auth_key)?;
     }
@@ -111,9 +127,22 @@ fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), S
         return Err("Chatbox text can be at most 144 characters.".into());
     }
     state.osc.set_port(settings.osc_port);
+    let mut current = state.settings.lock().unwrap();
+    settings.last_device = current.last_device.clone();
     settings::save(&state.config_dir, &settings).map_err(|e| format!("Could not save settings: {e}"))?;
-    *state.settings.lock().unwrap() = settings;
+    *current = settings;
     Ok(())
+}
+
+fn remember_device(app: &AppHandle, device_id: &str) {
+    let state = app.state::<AppState>();
+    let mut s = state.settings.lock().unwrap();
+    if s.last_device.as_deref() != Some(device_id) {
+        s.last_device = Some(device_id.to_string());
+        if let Err(e) = settings::save(&state.config_dir, &s) {
+            eprintln!("Could not save settings: {e}");
+        }
+    }
 }
 
 #[tauri::command]
@@ -129,10 +158,15 @@ async fn scan(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<DeviceIn
 #[tauri::command]
 async fn connect(app: AppHandle, state: State<'_, AppState>, device_id: String) -> Result<(), String> {
     miband::parse_auth_key(&state.settings.lock().unwrap().auth_key)?;
+    start_session(app, device_id).await;
+    Ok(())
+}
+
+async fn start_session(app: AppHandle, device_id: String) {
+    let state = app.state::<AppState>();
     state.stop_session().await;
     let task = tauri::async_runtime::spawn(supervise(app.clone(), device_id.clone()));
     *state.session.lock().await = Some((task, device_id));
-    Ok(())
 }
 
 async fn supervise(app: AppHandle, device_id: String) {
@@ -166,8 +200,8 @@ async fn run_attempt(app: &AppHandle, device_id: &str) -> (bool, anyhow::Error) 
             .ok_or_else(|| anyhow::anyhow!("The band was not found. Is it nearby?"))?;
         let on_event = |event: SessionEvent| match event {
             SessionEvent::Status(phase, msg) => {
-                if phase == "measuring" {
-                    reached.store(true, Ordering::Relaxed);
+                if phase == "measuring" && !reached.swap(true, Ordering::Relaxed) {
+                    remember_device(app, device_id);
                 }
                 emit_status(app, phase, msg)
             }
@@ -210,16 +244,24 @@ fn main() {
             let config_dir = app.path().app_config_dir()?;
             let settings = settings::load(&config_dir);
             let osc = osc::OscSender::new(settings.osc_port)?;
+            let auto_device = settings
+                .last_device
+                .clone()
+                .filter(|_| settings.auto_connect && miband::parse_auth_key(&settings.auth_key).is_ok());
             app.manage(AppState {
                 config_dir,
                 settings: Mutex::new(settings),
                 osc,
                 adapter: Default::default(),
                 session: Default::default(),
+                status: Mutex::new(Status { phase: "idle", message: "Ready.".into() }),
             });
+            if let Some(id) = auto_device {
+                tauri::async_runtime::spawn(start_session(app.handle().clone(), id));
+            }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_settings, save_settings, scan, connect, disconnect])
+        .invoke_handler(tauri::generate_handler![get_settings, save_settings, get_status, scan, connect, disconnect])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
